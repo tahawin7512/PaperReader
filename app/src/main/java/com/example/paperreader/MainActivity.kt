@@ -116,22 +116,46 @@ class MainActivity : AppCompatActivity(), OnPageChangeListener {
             addNote()
         })
 
-        bottom.addView(button("Copy page text") {
-            
+        
+bottom.addView(button("Copy page text") {
+    copyPageText()
+})
+
 private fun copyPageText() {
     val file = currentFile ?: return toast("Open a PDF first")
 
     Thread {
         try {
             PDDocument.load(file).use { doc ->
-
-                val pageNumber = currentPage.toInt()
-                    .coerceIn(0, doc.numberOfPages - 1) + 1
+                val pageNumber = (currentPage.toInt() + 1)
+                    .coerceIn(1, doc.numberOfPages)
 
                 val stripper = PDFTextStripper().apply {
                     startPage = pageNumber
                     endPage = pageNumber
                 }
+
+                val text = stripper.getText(doc)
+
+                runOnUiThread {
+                    val clipboard =
+                        getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+
+                    clipboard.setPrimaryClip(
+                        android.content.ClipData.newPlainText("PDF page", text)
+                    )
+
+                    toast("Page text copied")
+                }
+            }
+        } catch (e: Exception) {
+            runOnUiThread {
+                toast("Copy failed: ${e.message}")
+            }
+        }
+    }.start()
+}
+
 
                 val text = stripper.getText(doc)
 
