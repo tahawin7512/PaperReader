@@ -1,12 +1,21 @@
+
 package com.example.paperreader
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
 import android.view.Gravity
-import android.widget.*
-import androidx.appcompat.app.AppCompatActivity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.edit
 import com.github.barteksc.pdfviewer.PDFView
@@ -19,56 +28,60 @@ import java.io.FileOutputStream
 
 class MainActivity : AppCompatActivity(), OnPageChangeListener {
 
-    private lateinit var root: LinearLayout
     private lateinit var pdfView: PDFView
     private lateinit var status: TextView
     private lateinit var prefs: android.content.SharedPreferences
 
     private var currentFile: File? = null
-    private var pageCount = 0
-    private var currentPage = 0
+    private var currentPage: Int = 0
+    private var pageCount: Int = 0
 
-    private val pickPdf = 41
+    private val pickPdfRequest = 1001
 
-    private val bookmarks by lazy {
-        mutableSetOf<Int>().apply {
-            prefs.getStringSet("bookmarks", emptySet())
-                ?.mapNotNull { it.toIntOrNull() }
-                ?.let(::addAll)
+    private val bookmarks: MutableSet<Int>
+        get() {
+            val saved = prefs.getStringSet(
+                bookmarkKey(),
+                emptySet()
+            ) ?: emptySet()
+
+            return saved.mapNotNull { it.toIntOrNull() }.toMutableSet()
         }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        prefs = getSharedPreferences("reader", MODE_PRIVATE)
+        prefs = getSharedPreferences("paper_reader_settings", MODE_PRIVATE)
+
+        AppCompatDelegate.setDefaultNightMode(
+            if (prefs.getBoolean("dark_mode", false)) {
+                AppCompatDelegate.MODE_NIGHT_YES
+            } else {
+                AppCompatDelegate.MODE_NIGHT_NO
+            }
+        )
 
         PDFBoxResourceLoader.init(applicationContext)
 
-        applyTheme()
-        buildUi()
+        buildInterface()
 
-        val saved = prefs.getString("last_path", null)
+        val savedPath = prefs.getString("last_file", null)
 
-        if (saved != null && File(saved).exists()) {
-            openFile(File(saved), prefs.getInt("last_page", 0))
+        if (!savedPath.isNullOrBlank()) {
+            val savedFile = File(savedPath)
+
+            if (savedFile.exists()) {
+                val savedPage = prefs.getInt("last_page", 0)
+                openPdf(savedFile, savedPage)
+            }
         }
     }
 
-    private fun applyTheme() {
-        AppCompatDelegate.setDefaultNightMode(
-            if (prefs.getBoolean("dark", false))
-                AppCompatDelegate.MODE_NIGHT_YES
-            else
-                AppCompatDelegate.MODE_NIGHT_NO
-        )
-    }
+    private fun buildInterface() {
 
-    private fun buildUi() {
-
-        root = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(12, 8, 12, 4)
+            setPadding(8, 8, 8, 8)
         }
 
         val toolbar = LinearLayout(this).apply {
@@ -76,18 +89,43 @@ class MainActivity : AppCompatActivity(), OnPageChangeListener {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        toolbar.addView(button("Open PDF") { choosePdf() })
-        toolbar.addView(button("Search") { searchDialog() })
-        toolbar.addView(button("Bookmark") { toggleBookmark() })
-        toolbar.addView(button("Bookmarks") { showBookmarks() })
-        toolbar.addView(button("Dark") { toggleDark() })
+        toolbar.addView(createButton("Open PDF") {
+            choosePdf()
+        })
 
-        root.addView(toolbar)
+        toolbar.addView(createButton("Search") {
+            showSearchDialog()
+        })
+
+        toolbar.addView(createButton("Bookmark") {
+            toggleBookmark()
+        })
+
+        toolbar.addView(createButton("Bookmarks") {
+            showBookmarks()
+        })
+
+        toolbar.addView(createButton("Dark mode") {
+            toggleDarkMode()
+        })
+
+        val toolbarScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(toolbar)
+        }
+
+        root.addView(
+            toolbarScroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         status = TextView(this).apply {
             text = "Open a PDF to start reading"
-            textSize = 13f
-            setPadding(6, 8, 6, 8)
+            textSize = 14f
+            setPadding(8, 12, 8, 12)
         }
 
         root.addView(status)
@@ -96,122 +134,82 @@ class MainActivity : AppCompatActivity(), OnPageChangeListener {
 
         root.addView(
             pdfView,
-            LinearLayout.LayoutParams(-1, 0, 1f)
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
         )
 
-        val bottom = LinearLayout(this).apply {
-            gravity = Gravity.CENTER
+        val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
         }
 
-        bottom.addView(button("◀") {
-            jump((currentPage - 1).coerceAtLeast(0))
+        bottomBar.addView(createButton("Previous") {
+            goToPage(currentPage - 1)
         })
 
-        bottom.addView(button("Thumbnails") {
-            showThumbnails()
+        bottomBar.addView(createButton("Pages") {
+            showPages()
         })
 
-        bottom.addView(button("Highlight / Note") {
+        bottomBar.addView(createButton("Note") {
             addNote()
         })
 
-        
-bottom.addView(button("Copy page text") {
-    copyPageText()
-})
-
-private fun copyPageText() {
-    val file = currentFile ?: return toast("Open a PDF first")
-
-    Thread {
-        try {
-            PDDocument.load(file).use { doc ->
-                val pageNumber = (currentPage.toInt() + 1)
-                    .coerceIn(1, doc.numberOfPages)
-
-                val stripper = PDFTextStripper().apply {
-                    startPage = pageNumber
-                    endPage = pageNumber
-                }
-
-                val text = stripper.getText(doc)
-
-                runOnUiThread {
-                    val clipboard =
-                        getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-
-                    clipboard.setPrimaryClip(
-                        android.content.ClipData.newPlainText("PDF page", text)
-                    )
-
-                    toast("Page text copied")
-                }
-            }
-        } catch (e: Exception) {
-            runOnUiThread {
-                toast("Copy failed: ${e.message}")
-            }
-        }
-    }.start()
-}
-
-
-                val text = stripper.getText(doc)
-
-                runOnUiThread {
-                    val clipboard =
-                        getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-
-                    clipboard.setPrimaryClip(
-                        android.content.ClipData.newPlainText("PDF page", text)
-                    )
-
-                    toast("Page text copied")
-                }
-            }
-        } catch (e: Exception) {
-            runOnUiThread {
-                toast("Copy failed: ${e.message}")
-            }
-        }
-    }.start()
-}
-
+        bottomBar.addView(createButton("Copy text") {
+            copyPageText()
         })
 
-        bottom.addView(button("▶") {
-            jump(
-                (currentPage + 1)
-                    .coerceAtMost((pageCount - 1).coerceAtLeast(0))
+        bottomBar.addView(createButton("Next") {
+            goToPage(currentPage + 1)
+        })
+
+        val bottomScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(bottomBar)
+        }
+
+        root.addView(
+            bottomScroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
-        })
-
-        root.addView(bottom)
+        )
 
         setContentView(root)
     }
 
-    private fun button(label: String, action: () -> Unit) =
-        Button(this).apply {
-            text = label
+    private fun createButton(
+        title: String,
+        action: () -> Unit
+    ): Button {
+
+        return Button(this).apply {
+            text = title
             isAllCaps = false
             textSize = 11f
-            setPadding(5, 0, 5, 0)
-            setOnClickListener { action() }
+            setPadding(6, 4, 6, 4)
+
+            setOnClickListener {
+                action()
+            }
         }
+    }
 
     private fun choosePdf() {
 
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/pdf"
         }
 
-        startActivityForResult(i, pickPdf)
+        startActivityForResult(intent, pickPdfRequest)
     }
 
-    @Deprecated("Use Activity Result API in production")
+    @Deprecated("Using Activity Result API is recommended")
     override fun onActivityResult(
         requestCode: Int,
         resultCode: Int,
@@ -219,62 +217,82 @@ private fun copyPageText() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
-        if (requestCode == pickPdf && resultCode == Activity.RESULT_OK) {
+        if (
+            requestCode == pickPdfRequest &&
+            resultCode == Activity.RESULT_OK
+        ) {
 
-            data?.data?.let { uri ->
+            val uri = data?.data ?: return
 
-                try {
-                    val file = File(
-                        cacheDir,
-                        "opened_${System.currentTimeMillis()}.pdf"
-                    )
+            try {
 
-                    contentResolver.openInputStream(uri)!!.use { input ->
-                        FileOutputStream(file).use { output ->
-                            input.copyTo(output)
-                        }
+                val destination = File(
+                    cacheDir,
+                    "paper_reader_${System.currentTimeMillis()}.pdf"
+                )
+
+                contentResolver.openInputStream(uri)?.use { input ->
+
+                    FileOutputStream(destination).use { output ->
+                        input.copyTo(output)
                     }
 
-                    openFile(file, 0)
+                } ?: throw Exception("Cannot read selected file")
 
-                } catch (e: Exception) {
-                    toast("Could not open PDF: ${e.message}")
-                }
+                openPdf(destination, 0)
+
+            } catch (e: Exception) {
+
+                showToast("Cannot open PDF: ${e.message}")
             }
         }
     }
 
-    private fun openFile(file: File, page: Int) {
+    private fun openPdf(file: File, page: Int) {
+
+        if (!file.exists()) {
+            showToast("PDF file does not exist")
+            return
+        }
 
         currentFile = file
 
+        val safePage = page.coerceAtLeast(0)
+
         pdfView.fromFile(file)
-            .defaultPage(page)
+            .defaultPage(safePage)
             .onPageChange(this)
             .enableSwipe(true)
             .swipeHorizontal(false)
             .enableDoubletap(true)
             .spacing(6)
-            .nightMode(prefs.getBoolean("dark", false))
+            .nightMode(prefs.getBoolean("dark_mode", false))
             .onLoad { count ->
+
                 pageCount = count
-                currentPage = page.coerceIn(
+
+                currentPage = safePage.coerceIn(
                     0,
                     (count - 1).coerceAtLeast(0)
                 )
+
                 updateStatus()
             }
-            .onError {
-                toast("PDF rendering failed: ${it.message}")
+            .onError { error ->
+                showToast("PDF display error: ${error.message}")
             }
             .load()
 
         prefs.edit {
-            putString("last_path", file.absolutePath)
+            putString("last_file", file.absolutePath)
+            putInt("last_page", safePage)
         }
     }
 
-    override fun onPageChanged(page: Int, pageCount: Int) {
+    override fun onPageChanged(
+        page: Int,
+        pageCount: Int
+    ) {
 
         currentPage = page
         this.pageCount = pageCount
@@ -287,132 +305,175 @@ private fun copyPageText() {
     }
 
     private fun updateStatus() {
+
+        val name = currentFile?.name ?: "No document"
+
         status.text =
-            "${currentFile?.name ?: "No document"}   •   Page ${currentPage + 1} / $pageCount"
+            "$name   |   Page ${currentPage + 1} / $pageCount"
     }
 
-    private fun jump(page: Int) {
-        if (pageCount > 0) {
-            pdfView.jumpTo(page, true)
+    private fun goToPage(page: Int) {
+
+        if (pageCount <= 0) {
+            showToast("Open a PDF first")
+            return
         }
+
+        val safePage = page.coerceIn(0, pageCount - 1)
+
+        pdfView.jumpTo(safePage, true)
+    }
+
+    private fun bookmarkKey(): String {
+
+        val fileName = currentFile?.absolutePath ?: "default"
+
+        return "bookmarks_${fileName.hashCode()}"
     }
 
     private fun toggleBookmark() {
 
         if (currentFile == null) {
-            return toast("Open a PDF first")
+            showToast("Open a PDF first")
+            return
         }
 
-        if (!bookmarks.add(currentPage)) {
-            bookmarks.remove(currentPage)
+        val saved = bookmarks
+
+        val message = if (saved.contains(currentPage)) {
+            saved.remove(currentPage)
+            "Bookmark removed"
+        } else {
+            saved.add(currentPage)
+            "Bookmark added"
         }
 
         prefs.edit {
             putStringSet(
-                "bookmarks",
-                bookmarks.map { it.toString() }.toSet()
+                bookmarkKey(),
+                saved.map { it.toString() }.toSet()
             )
         }
 
-        toast(
-            if (currentPage in bookmarks)
-                "Bookmark added"
-            else
-                "Bookmark removed"
-        )
+        showToast(message)
     }
 
     private fun showBookmarks() {
 
-        if (bookmarks.isEmpty()) {
-            return toast("No bookmarks yet")
+        if (currentFile == null) {
+            showToast("Open a PDF first")
+            return
         }
 
         val pages = bookmarks.sorted()
 
-        AlertDialogBuilder(
-            "Bookmarks",
-            pages.map { "Page ${it + 1}" }
-        ) { index ->
-            jump(pages[index])
-        }.show()
-    }
-
-    private fun showThumbnails() {
-
-        if (pageCount == 0) {
-            return toast("Open a PDF first")
+        if (pages.isEmpty()) {
+            showToast("No bookmarks yet")
+            return
         }
 
-        val choices = (0 until pageCount)
-            .map { "Page ${it + 1}" }
-            .toTypedArray()
+        val labels = pages.map {
+            "Page ${it + 1}"
+        }.toTypedArray()
 
         AlertDialog.Builder(this)
-            .setTitle("Page thumbnails / page list")
-            .setItems(choices) { _, which ->
-                jump(which)
+            .setTitle("Bookmarks")
+            .setItems(labels) { _, position ->
+                goToPage(pages[position])
             }
+            .setNegativeButton("Close", null)
             .show()
     }
 
-    private fun searchDialog() {
+    private fun showPages() {
+
+        if (pageCount <= 0) {
+            showToast("Open a PDF first")
+            return
+        }
+
+        val labels = (0 until pageCount).map {
+            "Page ${it + 1}"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Pages")
+            .setItems(labels) { _, position ->
+                goToPage(position)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showSearchDialog() {
 
         if (currentFile == null) {
-            return toast("Open a PDF first")
+            showToast("Open a PDF first")
+            return
         }
 
         val input = EditText(this).apply {
-            hint = "Search in this PDF"
+            hint = "Enter text to search"
         }
 
         AlertDialog.Builder(this)
-            .setTitle("Find text")
+            .setTitle("Search PDF")
             .setView(input)
             .setPositiveButton("Search") { _, _ ->
-                searchText(input.text.toString())
+                searchPdf(input.text.toString())
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun searchText(query: String) {
+    private fun searchPdf(query: String) {
 
-        if (query.isBlank()) return
+        if (query.isBlank()) {
+            showToast("Enter search text")
+            return
+        }
+
+        val file = currentFile ?: return
 
         Thread {
 
             try {
 
-                PDDocument.load(currentFile).use { doc ->
+                PDDocument.load(file).use { document ->
 
                     val stripper = PDFTextStripper()
-                    val hits = mutableListOf<Int>()
+                    val matches = mutableListOf<Int>()
 
-                    for (p in 1..doc.numberOfPages) {
+                    for (page in 1..document.numberOfPages) {
 
-                        stripper.startPage = p
-                        stripper.endPage = p
+                        stripper.startPage = page
+                        stripper.endPage = page
 
-                        if (stripper.getText(doc).contains(query, true)) {
-                            hits.add(p - 1)
+                        val pageText = stripper.getText(document)
+
+                        if (pageText.contains(query, ignoreCase = true)) {
+                            matches.add(page - 1)
                         }
                     }
 
                     runOnUiThread {
 
-                        if (hits.isEmpty()) {
-                            toast("No matches found")
+                        if (matches.isEmpty()) {
+
+                            showToast("No matches found")
+
                         } else {
 
+                            val labels = matches.map {
+                                "Page ${it + 1}"
+                            }.toTypedArray()
+
                             AlertDialog.Builder(this)
-                                .setTitle("Matches: ${hits.size} pages")
-                                .setItems(
-                                    hits.map { "Page ${it + 1}" }
-                                        .toTypedArray()
-                                ) { _, which ->
-                                    jump(hits[which])
+                                .setTitle("${matches.size} matching pages")
+                                .setItems(labels) { _, position ->
+                                    goToPage(matches[position])
                                 }
+                                .setNegativeButton("Close", null)
                                 .show()
                         }
                     }
@@ -421,7 +482,7 @@ private fun copyPageText() {
             } catch (e: Exception) {
 
                 runOnUiThread {
-                    toast("Search failed: ${e.message}")
+                    showToast("Search failed: ${e.message}")
                 }
             }
 
@@ -430,27 +491,34 @@ private fun copyPageText() {
 
     private fun addNote() {
 
-        if (currentFile == null) {
-            return toast("Open a PDF first")
+        val file = currentFile
+
+        if (file == null) {
+            showToast("Open a PDF first")
+            return
         }
 
-        val field = EditText(this).apply {
-            hint = "Write a note for page ${currentPage + 1}"
+        val noteKey =
+            "note_${file.absolutePath.hashCode()}_$currentPage"
+
+        val previousNote = prefs.getString(noteKey, "")
+
+        val input = EditText(this).apply {
+            hint = "Write your note"
+            setText(previousNote)
+            minLines = 3
         }
 
         AlertDialog.Builder(this)
-            .setTitle("Page annotation")
-            .setView(field)
+            .setTitle("Note for page ${currentPage + 1}")
+            .setView(input)
             .setPositiveButton("Save") { _, _ ->
 
-                val key =
-                    "note_${currentFile!!.name}_$currentPage"
-
                 prefs.edit {
-                    putString(key, field.text.toString())
+                    putString(noteKey, input.text.toString())
                 }
 
-                toast("Note saved for page ${currentPage + 1}")
+                showToast("Note saved")
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -459,80 +527,80 @@ private fun copyPageText() {
     private fun copyPageText() {
 
         val file = currentFile
-            ?: return toast("Open a PDF first")
+
+        if (file == null) {
+            showToast("Open a PDF first")
+            return
+        }
+
+        val selectedPage = currentPage + 1
 
         Thread {
 
             try {
 
-                PDDocument.load(file).use { doc ->
+                PDDocument.load(file).use { document ->
 
-                    val stripper = PDFTextStripper().apply {
-                        startPage = currentPage + 1
-                        endPage = currentPage + 1
+                    if (selectedPage > document.numberOfPages) {
+                        throw Exception("Invalid page number")
                     }
 
-                    val text = stripper.getText(doc)
+                    val stripper = PDFTextStripper().apply {
+                        startPage = selectedPage
+                        endPage = selectedPage
+                    }
+
+                    val extractedText = stripper.getText(document)
 
                     runOnUiThread {
 
                         val clipboard =
-                            getSystemService(CLIPBOARD_SERVICE)
-                                as android.content.ClipboardManager
+                            getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
 
-                        clipboard.setPrimaryClip(
-                            android.content.ClipData.newPlainText(
-                                "PDF page",
-                                text
-                            )
+                        val clip = ClipData.newPlainText(
+                            "PDF page ${selectedPage}",
+                            extractedText
                         )
 
-                        toast("Page text copied")
+                        clipboard.setPrimaryClip(clip)
+
+                        showToast("Page text copied")
                     }
                 }
 
             } catch (e: Exception) {
 
                 runOnUiThread {
-                    toast("Copy failed: ${e.message}")
+                    showToast("Copy failed: ${e.message}")
                 }
             }
 
         }.start()
     }
 
-    private fun toggleDark() {
+    private fun toggleDarkMode() {
+
+        val newValue = !prefs.getBoolean("dark_mode", false)
 
         prefs.edit {
-            putBoolean(
-                "dark",
-                !prefs.getBoolean("dark", false)
-            )
+            putBoolean("dark_mode", newValue)
         }
 
-        applyTheme()
-
-        currentFile?.let {
-            openFile(it, currentPage)
-        }
+        AppCompatDelegate.setDefaultNightMode(
+            if (newValue) {
+                AppCompatDelegate.MODE_NIGHT_YES
+            } else {
+                AppCompatDelegate.MODE_NIGHT_NO
+            }
+        )
     }
 
-    private fun toast(message: String) {
+    private fun showToast(message: String) {
+
         Toast.makeText(
             this,
             message,
             Toast.LENGTH_SHORT
         ).show()
     }
-
-    private fun AlertDialogBuilder(
-        title: String,
-        items: List<String>,
-        select: (Int) -> Unit
-    ) =
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setItems(items.toTypedArray()) { _, which ->
-                select(which)
-            }
 }
